@@ -278,15 +278,54 @@ force 모드는 해당 블록 하나만 적는다.
   삭제 여부는 사용자가 정한다.
   같은 위치의 `<파일>.wormhole-conflict-<machineId>-<generation>.diff`(양쪽 변경 내용 기록, `conflicts[].diffPath`)도 같은 대상이므로 함께 보고한다.
 - `reason: "missing-plugins"` 차단은 이 질문 대상이 아니다.
-  이때는 `missing` 목록을 보고하고 `installCommands` 를 배열 순서 그대로 사용자에게 보여 준다.
-  - 각 항목은 사용자가 Claude Code 입력창에 직접 입력하는 슬래시 명령이다.
-    Bash 로 실행하지 않는다.
-  - `/plugin marketplace add` 항목이 `/plugin install` 항목보다 앞에 있다.
-    순서를 바꾸지 않는다.
-  - `unresolvedMarketplaces` 는 소스를 알 수 없는 마켓플레이스다.
-    `installCommands` 에 그 마켓플레이스의 명령은 없다.
-    별도 줄로 보고하고, 그 마켓플레이스를 등록한 머신에서 소스를 확인해 직접 등록하도록 안내한다.
-  - 명령을 입력한 뒤 sync 를 다시 실행하도록 안내한다.
+  아래 「미설치 플러그인 자동 설치」 절을 따른다.
+
+## 미설치 플러그인 자동 설치
+
+`reason: "missing-plugins"` 로 중단되면 빠진 플러그인을 설치하고 sync 를 1회 재실행한다.
+플러그인은 hook 과 MCP 서버로 이 머신에서 코드를 실행한다.
+그래서 새 마켓플레이스를 더하기 전에는 사용자에게 묻는다.
+빠진 플러그인이 하나라도 남으면 sync 가 다시 막히므로, 전부 설치할 수 있을 때만 설치를 시작한다.
+
+### 설치 전 확인
+
+- `missing` 목록을 사용자에게 알린다.
+- `missing` 의 키가 모두 `^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$` 에 맞는지 확인한다.
+  맞지 않는 키가 있으면 그 키를 보고하고 멈춘다.
+- `unresolvedMarketplaces` 는 wormhole 이 소스를 모르는 마켓플레이스다.
+  비어 있지 않으면 `claude plugin marketplace list` 출력에서 그 이름을 찾는다.
+  - 이름이 모두 있으면 추가하지 않고 설치할 수 있다.
+  - 없는 이름이 있으면 아무것도 설치하지 않고 멈춘다.
+    그 마켓플레이스를 등록한 머신에서 소스를 확인해 직접 등록하도록 안내한다.
+- `installCommands` 에 `/plugin marketplace add` 항목이 있으면 `AskUserQuestion` 으로 한 번 묻는다.
+  질문에 추가할 소스 전부와 `missing` 목록을 적는다.
+  - 추가하고 설치 (Recommended) — 소스를 등록하고 `missing` 의 플러그인을 모두 설치한다.
+  - 설치하지 않음 — 아무것도 설치하지 않고 멈춘다.
+  - 질문할 수 없는 실행은 「설치하지 않음」 으로 처리하고 `installCommands` 를 보고한다.
+- `/plugin marketplace add` 항목이 없으면 묻지 않고 설치한다.
+
+### 설치와 재실행
+
+- `installCommands` 를 배열 순서대로 한 항목씩 Bash 로 실행한다.
+  항목 앞의 `/plugin` 을 `claude plugin` 으로 바꾸고, `install` 명령에는 `--json` 을 붙인다.
+- 이어서 `unresolvedMarketplaces` 에 속한 `missing` 의 키마다 아래 명령을 실행한다.
+
+```bash
+claude plugin install '<플러그인>@<마켓플레이스>' --json
+```
+
+- 종료 코드가 0 이 아니거나 `install` 결과의 `outcome` 이 `ok` 가 아니면 실패다.
+  실패하면 남은 명령과 sync 를 실행하지 않고 멈춘다.
+  설치한 플러그인, 남은 플러그인, 실패한 명령과 오류 문구를 보고한다.
+- 명령에 `-y`·`--yes`·`--accept-command` 를 붙이지 않는다.
+  설치가 마켓플레이스가 정한 명령의 확인을 요구하면 실패로 처리하고 그 명령을 사용자에게 보여 준다.
+- 모두 성공하면 sync 를 처음과 같은 인자로 1회 재실행한다.
+  이유 파일을 만들었으면 그 파일을 그대로 쓴다.
+  - 다시 `missing-plugins` 로 끝나면 남은 `missing` 을 보고하고 멈춘다.
+  - 충돌로 끝나면 위 「충돌 차단 및 해소 안내」 절을 따른다.
+    그 절에서 사용자가 해소를 고른 뒤 실행하는 sync 는 이 1회에 세지 않는다.
+- 결과 요약에 자동으로 설치한 플러그인과 추가한 마켓플레이스를 적는다.
+  새 플러그인을 지금 세션에 적용하려면 `/reload-plugins` 를 입력하거나 Claude Code 를 재시작하도록 안내한다.
 
 ## Force 모드 (파괴적 — 주의)
 

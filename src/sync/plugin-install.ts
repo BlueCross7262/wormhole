@@ -18,6 +18,8 @@ const BUILTIN_MARKETPLACE_REPOS: Record<string, string> = {
   "claude-plugins-official": "anthropics/claude-plugins-official",
 };
 
+const PREREGISTERED_MARKETPLACES = new Set(["anthropic-plugin-directory"]);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -88,7 +90,10 @@ export function buildPluginInstallGuidance(
 
     let usable = resolvedAdds.get(marketplace);
     if (usable === undefined) {
-      if (isMarketplaceRegistered(marketplace, known)) {
+      if (
+        PREREGISTERED_MARKETPLACES.has(marketplace) ||
+        isMarketplaceRegistered(marketplace, known)
+      ) {
         usable = true;
       } else {
         const addCommand = resolveAddCommand(marketplace, settings);

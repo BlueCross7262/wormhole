@@ -189,6 +189,23 @@ describe("buildPluginInstallGuidance", () => {
     ]);
   });
 
+  test("Claude Code 내장 marketplace 는 레지스트리에 없어도 add 없이 install 만 낸다", () => {
+    const dir = mkPluginsDir();
+    assert.deepEqual(
+      buildPluginInstallGuidance(["skill-reviewer@anthropic-plugin-directory"], {}, dir),
+      {
+        installCommands: ["/plugin install skill-reviewer@anthropic-plugin-directory"],
+        unresolvedMarketplaces: [],
+      },
+    );
+  });
+
+  test("내장 marketplace 라도 installPath 없는 설치 기록은 checkInstallPrereqs 가 계속 막는다", () => {
+    const key = "x@anthropic-plugin-directory";
+    const dir = mkPluginsDir({ installed: { [key]: [{ version: "1" }] } });
+    assert.deepEqual(checkInstallPrereqs({ enabledPlugins: { [key]: true } }, dir).missing, [key]);
+  });
+
   test("marketplace 이름이 __proto__ 여도 프로토타입을 소스로 읽지 않는다", () => {
     const dir = mkPluginsDir();
     const result = buildPluginInstallGuidance(["x@__proto__"], {}, dir);
