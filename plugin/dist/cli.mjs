@@ -34061,6 +34061,7 @@ var SAFE_GIT_URL = /^(https:\/\/|git@)[A-Za-z0-9._~:/@+%-]+$/;
 var BUILTIN_MARKETPLACE_REPOS = {
   "claude-plugins-official": "anthropics/claude-plugins-official"
 };
+var PREREGISTERED_MARKETPLACES = /* @__PURE__ */ new Set(["anthropic-plugin-directory"]);
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -34112,7 +34113,7 @@ function buildPluginInstallGuidance(missing, settings, pluginsDir) {
     const marketplace = key.slice(key.lastIndexOf("@") + 1);
     let usable = resolvedAdds.get(marketplace);
     if (usable === void 0) {
-      if (isMarketplaceRegistered(marketplace, known)) {
+      if (PREREGISTERED_MARKETPLACES.has(marketplace) || isMarketplaceRegistered(marketplace, known)) {
         usable = true;
       } else {
         const addCommand = resolveAddCommand(marketplace, settings);
@@ -36054,7 +36055,7 @@ import * as nodePath from "node:path";
 import { readFileSync as readFileSync5 } from "node:fs";
 import { fileURLToPath } from "node:url";
 function resolveVersion() {
-  if (true) return "0.5.35";
+  if (true) return "0.5.36";
   try {
     const pkgPath = fileURLToPath(new URL("../package.json", import.meta.url));
     const pkg = JSON.parse(readFileSync5(pkgPath, "utf-8"));
