@@ -37,18 +37,20 @@ import type {
   ReasonsResult,
   ReasonView,
   PushPendingItem,
+  SettingsMergeResult,
 } from "../types.js";
 import type { AgeCrypto } from "../crypto/age.js";
 import type { RemoteStore } from "../webdav/client.js";
 import { ManifestStore, ManifestConflictError, MANIFEST_FILE } from "./manifest.js";
 import {
   computeChangeDiff,
+  isDiffBaseUsable,
   pruneChangeDiffs,
   renderDiffSection,
   MAX_DIFF_BYTES_PER_KEY,
   MAX_TOTAL_DIFF_BYTES,
 } from "./change-diff.js";
-import { computeStatus } from "./diff.js";
+import { computeStatus, toConflictItem } from "./diff.js";
 import { DEFAULT_SETTINGS_EXCLUDE } from "../config.js";
 import { scanLocal, isKeyInScope, isSkillSubscribeKey } from "./scanner.js";
 import { hashFile, sha256, blobName } from "./hash.js";
@@ -72,8 +74,7 @@ import {
   normalizeClaudeJsonForSync,
   mergeClaudeJsonForPull,
   tokenizeHome,
-  detokenizeHome,
-  extractSharedSubset,
+  restoreHome,
 } from "./settings-merge.js";
 import {
   buildPluginInstallGuidance,
@@ -656,27 +657,21 @@ export class SyncEngine {
       // blob 과 base 가 모두 정규화폼이라 정규화 차이가 diff 로 새지 않는다.
       const baseForDiff = await this.readBaseSnapshotBuffer(key);
       // base 스냅샷과 직전 원격 엔트리가 어긋나면 diff 의 출발점이 실제 gen N 콘텐츠가 아니다.
-      // baseHash 는 upsertEntry 가 원격 엔트리 해시로 확정하므로 계약은 유지되지만, 본문은
-      // 그 해시가 가리키는 콘텐츠와 다를 수 있다 — advisory 라 막지 않고 알린다.
-      const prevEntry = manifest.entries[key];
-      if (baseForDiff !== null && prevEntry && !prevEntry.deleted) {
-        const baseSnapHash = sha256(baseForDiff);
-        if (baseSnapHash !== prevEntry.contentHash) {
-          this.logger?.warn(
-            `[engine] changeDiff: base 스냅샷이 원격 엔트리와 불일치 — diff 본문이 부정확할 수 있음 ${key} base=${baseSnapHash.slice(0, 8)} remote=${prevEntry.contentHash.slice(0, 8)}`,
-          );
-        }
+      // 틀린 본문을 싣는 대신 diff 를 비워 "정보 없음" 으로 둔다 — advisory 라 push 는 막지 않는다.
+      const baseUsable = isDiffBaseUsable(baseForDiff, manifest.entries[key]);
+      if (!baseUsable) {
+        this.logger?.warn(
+          `[engine] changeDiff: base 스냅샷이 원격 엔트리와 불일치 — diff 를 남기지 않음 ${key} base=${baseForDiff === null ? "없음" : sha256(baseForDiff).slice(0, 8)} remote=${manifest.entries[key]?.contentHash.slice(0, 8)}`,
+        );
       }
-      const changeDiff = computeChangeDiff(
-        baseForDiff === null ? null : this.normalizeForDiff(key, baseForDiff.toString("utf-8")),
-        content.toString("utf-8"),
-        {
-          maxBytes: MAX_DIFF_BYTES_PER_KEY,
-          baseHash: null,
-          contentHash,
-          now: Date.now(),
-        },
-      );
+      const changeDiff = baseUsable
+        ? computeChangeDiff(baseForDiff?.toString("utf-8") ?? null, content.toString("utf-8"), {
+            maxBytes: MAX_DIFF_BYTES_PER_KEY,
+            baseHash: null,
+            contentHash,
+            now: Date.now(),
+          })
+        : null;
       const entry = ManifestStore.upsertEntry(
         manifest,
         key,
@@ -701,16 +696,14 @@ export class SyncEngine {
       const key = item.logicalKey;
       const generationBefore = manifest.entries[key]?.generation;
       const baseForDiff = await this.readBaseSnapshotBuffer(key);
-      const deleteDiff = computeChangeDiff(
-        baseForDiff === null ? null : this.normalizeForDiff(key, baseForDiff.toString("utf-8")),
-        null,
-        {
-          maxBytes: MAX_DIFF_BYTES_PER_KEY,
-          baseHash: null,
-          contentHash: "",
-          now: Date.now(),
-        },
-      );
+      const deleteDiff = isDiffBaseUsable(baseForDiff, manifest.entries[key])
+        ? computeChangeDiff(baseForDiff?.toString("utf-8") ?? null, null, {
+            maxBytes: MAX_DIFF_BYTES_PER_KEY,
+            baseHash: null,
+            contentHash: "",
+            now: Date.now(),
+          })
+        : null;
       const entry = ManifestStore.tombstoneEntry(manifest, key, this.machineId, deleteDiff);
       postCommit.push(async () => {
         await this.removeBaseSnapshot(key);
@@ -943,6 +936,7 @@ export class SyncEngine {
     const backupRoot = path.join(this.backupsDir, runTs);
     const applied: LogicalKey[] = [];
     const removed: LogicalKey[] = [];
+    const lateConflicts: ConflictItem[] = [];
     const nextState: SyncState = { ...state };
     // 롤백용 백업 매핑.
     const backedUp: Array<{ key: LogicalKey; absPath: string; backupPath: string | null }> = [];
@@ -973,7 +967,18 @@ export class SyncEngine {
         backedUp.push({ key, absPath, backupPath });
 
         if (isSettingsKey(key)) {
-          await this.applyPullSettings(key, absPath, plain, entry, nextState);
+          const conflict = await this.applyPullSettings(
+            key,
+            absPath,
+            plain,
+            entry,
+            item.localHash,
+            nextState,
+          );
+          if (conflict !== null) {
+            lateConflicts.push(conflict);
+            return;
+          }
         } else if (isClaudeJsonKey(key)) {
           await this.applyPullClaudeJson(key, absPath, plain, entry, nextState);
         } else {
@@ -1018,16 +1023,17 @@ export class SyncEngine {
     await this.removeEmptyParents(removed);
 
     const hadBackup = backedUp.some((b) => b.backupPath !== null);
+    const conflicts = [...status.conflicts, ...lateConflicts];
     const reasons = await this.collectReasons(
       remoteManifest,
-      [...applied, ...removed, ...status.conflicts.map((c) => c.logicalKey)],
+      [...applied, ...removed, ...conflicts.map((c) => c.logicalKey)],
       state,
     );
     const result: PullResult = {
       dryRun: false,
       applied,
       removed,
-      conflicts: status.conflicts,
+      conflicts,
       backupDir: hadBackup ? backupRoot : null,
       ...(reasons ? { reasons } : {}),
     };
@@ -1130,7 +1136,14 @@ export class SyncEngine {
           if (isClaudeJsonKey(key as LogicalKey)) {
             await this.applyPullClaudeJson(key as LogicalKey, absPath, plain, entry, nextState);
           } else if (isSettingsKey(key as LogicalKey)) {
-            await this.applyForceDownSettings(key as LogicalKey, absPath, plain, entry, nextState);
+            await this.applyForceDownSettings(
+              key as LogicalKey,
+              absPath,
+              await this.readTextFile(absPath),
+              plain,
+              entry,
+              nextState,
+            );
           } else {
             await this.atomicWriteFile(absPath, plain);
             await this.writeBaseSnapshot(key as LogicalKey, plain);
@@ -1195,67 +1208,77 @@ export class SyncEngine {
     };
   }
 
-  /** settings.json pull: 원격 shared subset 을 로컬에 3-way 머지(로컬고유키 보존). */
+  /** settings.json pull: 원격 채택(로컬고유키 보존). scan 뒤 바뀐 로컬은 3-way 머지, 불가하면 충돌 반환. */
   private async applyPullSettings(
     key: LogicalKey,
     absPath: string,
     remotePlain: Buffer,
     entry: FileEntry,
+    scannedHash: Sha256Hex | null,
     nextState: SyncState,
-  ): Promise<void> {
-    const home = this.config.home;
-    // 원격 shared 는 ${HOME} 토큰 공간. 3-way 비교가 동일 공간에서 이뤄지도록 로컬도 토큰화한다.
-    const remoteShared = this.parseJson(remotePlain.toString("utf-8")) ?? {};
-    const localReal = (await this.readJsonFile(absPath)) ?? {};
-    const localObj = home
-      ? (tokenizeHome(localReal, home) as Record<string, unknown>)
-      : localReal;
-    // base 스냅샷은 토큰 공간으로 저장되어 있음.
-    const baseShared = (await this.readBaseSnapshotJson(key)) ?? {};
+  ): Promise<ConflictItem | null> {
+    const localRaw = await this.readTextFile(absPath);
+    const localHash =
+      localRaw === null
+        ? null
+        : normalizeSettingsForSync(localRaw, this.config.home, this.settingsExclude()).hash;
+    if (localHash === scannedHash) {
+      await this.applyForceDownSettings(key, absPath, localRaw, remotePlain, entry, nextState);
+      return null;
+    }
 
-    const result = threeWayMerge(localObj, remoteShared, baseShared, this.settingsExclude());
-
-    // 사용자 파일은 실제 home 경로로 복원해서 쓴다.
-    const mergedReal = home ? detokenizeHome(result.merged, home) : result.merged;
-    const mergedText = JSON.stringify(mergedReal, null, 2);
-    await this.atomicWriteFile(absPath, mergedText);
-
-    // base 스냅샷은 토큰 공간(shared subset)을 보관해 다음 3-way 의 base 로 사용.
-    const sharedText = JSON.stringify(result.sharedSubset, null, 2);
-    await this.writeBaseSnapshot(key, sharedText);
-
-    nextState[key] = {
-      syncedHash: entry.contentHash,
-      syncedGeneration: entry.generation,
-    };
+    const localReal = localRaw === null ? null : this.parseJson(localRaw);
+    const baseShared = await this.readBaseSnapshotJson(key);
+    if (localReal !== null && baseShared !== null) {
+      const remoteShared = this.parseJson(remotePlain.toString("utf-8")) ?? {};
+      const { merged, hasConflict } = this.mergeSettings(localReal, remoteShared, baseShared);
+      if (!hasConflict) {
+        await this.adoptSettings(key, absPath, localReal, merged, remotePlain, entry, nextState);
+        return null;
+      }
+    }
+    return toConflictItem(key, localHash, entry);
   }
 
   private async applyForceDownSettings(
     key: LogicalKey,
     absPath: string,
+    localRaw: string | null,
     remotePlain: Buffer,
     entry: FileEntry,
     nextState: SyncState,
   ): Promise<void> {
-    const home = this.config.home;
+    const localReal = (localRaw === null ? null : this.parseJson(localRaw)) ?? {};
     const remoteShared = this.parseJson(remotePlain.toString("utf-8")) ?? {};
-    const localReal = (await this.readJsonFile(absPath)) ?? {};
-    const localObj = home
-      ? (tokenizeHome(localReal, home) as Record<string, unknown>)
-      : localReal;
-    const excludes = this.settingsExclude();
-    const baseShared = extractSharedSubset(localObj, excludes);
-    const result = threeWayMerge(localObj, remoteShared, baseShared, excludes);
-    const mergedReal = home ? detokenizeHome(result.merged, home) : result.merged;
-    await this.atomicWriteFile(absPath, JSON.stringify(mergedReal, null, 2));
-    // base 스냅샷도 제외키를 뺀 상태로 남긴다. 다음 3-way 의 base 가 이 파일이다.
-    await this.writeBaseSnapshot(
-      key,
-      JSON.stringify(extractSharedSubset(remoteShared, excludes), null, 2),
-    );
-    nextState[key] = { syncedHash: entry.contentHash, syncedGeneration: entry.generation };
+    const localObj = tokenizeHome(localReal, this.config.home) as Record<string, unknown>;
+    const { merged } = this.mergeSettings(localReal, remoteShared, localObj);
+    await this.adoptSettings(key, absPath, localReal, merged, remotePlain, entry, nextState);
   }
 
+  private mergeSettings(
+    localReal: Record<string, unknown>,
+    remoteShared: Record<string, unknown>,
+    baseShared: Record<string, unknown>,
+  ): SettingsMergeResult {
+    const localObj = tokenizeHome(localReal, this.config.home) as Record<string, unknown>;
+    return threeWayMerge(localObj, remoteShared, baseShared, this.settingsExclude());
+  }
+
+  private async adoptSettings(
+    key: LogicalKey,
+    absPath: string,
+    localReal: Record<string, unknown>,
+    merged: Record<string, unknown>,
+    remotePlain: Buffer,
+    entry: FileEntry,
+    nextState: SyncState,
+  ): Promise<void> {
+    const mergedReal = restoreHome(merged, this.config.home, localReal);
+    await this.atomicWriteFile(absPath, JSON.stringify(mergedReal, null, 2));
+    // base 스냅샷도 제외키를 뺀 상태로 남긴다. 다음 3-way 의 base 가 이 파일이다.
+    await this.writeBaseSnapshot(key, this.normalizeSnapshot(key, remotePlain, ""));
+    nextState[key] = { syncedHash: entry.contentHash, syncedGeneration: entry.generation };
+  }
 
   // .claude.json pull 적용: 원격 mcpServers 만 로컬에 머지하되 mcpServers 외 나머지 키는 로컬 보존.
   private async applyPullClaudeJson(
@@ -1456,7 +1479,7 @@ export class SyncEngine {
         copyPathUncertain,
         mergeable,
         conflictKeys,
-        remoteChangeDiff: entry.changeDiff ?? null,
+        remoteChangeDiff: conflict.remoteChangeDiff ?? null,
         localChangeDiff: await this.computeLocalChangeDiff(key, absPath),
         ...(previewReasons?.[key] ? { remoteReasons: previewReasons[key] } : {}),
       });
@@ -1619,7 +1642,7 @@ export class SyncEngine {
           continue;
         }
 
-        const mergedReal = home ? detokenizeHome(mergeResult.merged, home) : mergeResult.merged;
+        const mergedReal = restoreHome(mergeResult.merged, home, localReal);
         const prevStateEntry = nextState[key];
         try {
           await this.atomicWriteFile(absPath, JSON.stringify(mergedReal, null, 2));
@@ -1695,7 +1718,14 @@ export class SyncEngine {
         if (isClaudeJsonKey(key)) {
           await this.applyPullClaudeJson(key, absPath, remotePlain, entry, nextState);
         } else if (isSettingsKey(key)) {
-          await this.applyForceDownSettings(key, absPath, remotePlain, entry, nextState);
+          await this.applyForceDownSettings(
+            key,
+            absPath,
+            await this.readTextFile(absPath),
+            remotePlain,
+            entry,
+            nextState,
+          );
         } else {
           await this.atomicWriteFile(absPath, remotePlain);
           await this.writeBaseSnapshot(key, remotePlain);
@@ -1860,7 +1890,7 @@ export class SyncEngine {
         if (absPath !== null) {
           try {
             const content = await fs.readFile(absPath);
-            await this.writeBaseSnapshot(key, content);
+            await this.writeBaseSnapshot(key, this.normalizeSnapshot(key, content));
           } catch {
             // 로컬 파일을 읽지 못해도 state watermark 는 전진시킨다(다음 스캔에서 재평가).
           }
@@ -1875,14 +1905,18 @@ export class SyncEngine {
     return advanced;
   }
 
-  /** JSON 파일 읽어 객체로. 없거나 파싱 실패 시 null. */
-  private async readJsonFile(absPath: string): Promise<Record<string, unknown> | null> {
+  private async readTextFile(absPath: string): Promise<string | null> {
     try {
-      const raw = await fs.readFile(absPath, "utf-8");
-      return this.parseJson(raw);
+      return await fs.readFile(absPath, "utf-8");
     } catch {
       return null;
     }
+  }
+
+  /** JSON 파일 읽어 객체로. 없거나 파싱 실패 시 null. */
+  private async readJsonFile(absPath: string): Promise<Record<string, unknown> | null> {
+    const raw = await this.readTextFile(absPath);
+    return raw === null ? null : this.parseJson(raw);
   }
 
   /** 문자열 JSON 파싱. plain 객체 아니면 null. */
@@ -1917,16 +1951,27 @@ export class SyncEngine {
 
   /** base 스냅샷을 JSON 으로 읽기(settings 3-way base). 없으면 null. */
   private async readBaseSnapshotJson(key: LogicalKey): Promise<Record<string, unknown> | null> {
-    return this.readJsonFile(this.baseSnapshotPath(key));
+    const base = await this.readBaseSnapshotBuffer(key);
+    return base === null ? null : this.parseJson(base.toString("utf-8"));
   }
 
-  /** base 스냅샷 원본 바이트. 없거나 읽기 실패면 null(diff 는 advisory 라 실패를 전파하지 않는다). */
+  /** base 스냅샷 정규화 바이트. 없거나 읽기 실패면 null(diff 는 advisory 라 실패를 전파하지 않는다). */
   private async readBaseSnapshotBuffer(key: LogicalKey): Promise<Buffer | null> {
+    let raw: Buffer;
     try {
-      return await fs.readFile(this.baseSnapshotPath(key));
+      raw = await fs.readFile(this.baseSnapshotPath(key));
     } catch {
       return null;
     }
+    if (!isSettingsKey(key) && !isClaudeJsonKey(key)) return raw;
+    const canonical = this.normalizeSnapshot(key, raw, "");
+    const synced = (await this.readState())[key]?.syncedHash;
+    return sha256(canonical) === synced ? canonical : this.normalizeSnapshot(key, raw);
+  }
+
+  private normalizeSnapshot(key: LogicalKey, raw: Buffer, home?: string): Buffer {
+    if (!isSettingsKey(key) && !isClaudeJsonKey(key)) return raw;
+    return Buffer.from(this.normalizeForDiff(key, raw.toString("utf-8"), home), "utf-8");
   }
 
   /**
@@ -1940,12 +1985,12 @@ export class SyncEngine {
     return this.config.settingsExclude ?? DEFAULT_SETTINGS_EXCLUDE;
   }
 
-  private normalizeForDiff(key: LogicalKey, text: string): string {
+  private normalizeForDiff(key: LogicalKey, text: string, home: string = this.config.home): string {
     if (isSettingsKey(key)) {
-      return normalizeSettingsForSync(text, this.config.home, this.settingsExclude()).text;
+      return normalizeSettingsForSync(text, home, this.settingsExclude()).text;
     }
     if (isClaudeJsonKey(key)) {
-      return normalizeClaudeJsonForSync(text, this.config.syncMcpServers, this.config.home).text;
+      return normalizeClaudeJsonForSync(text, this.config.syncMcpServers, home).text;
     }
     return text;
   }
@@ -1970,8 +2015,8 @@ export class SyncEngine {
     }
     if (base === null && nextText === null) return null;
 
-    const baseText = base === null ? null : this.normalizeForDiff(key, base.toString("utf-8"));
-    const baseHash = baseText === null ? null : sha256(Buffer.from(baseText, "utf-8"));
+    const baseText = base === null ? null : base.toString("utf-8");
+    const baseHash = base === null ? null : sha256(base);
     return computeChangeDiff(baseText, nextText, {
       maxBytes,
       baseHash,

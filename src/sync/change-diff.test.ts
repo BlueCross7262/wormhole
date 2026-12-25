@@ -1,7 +1,14 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { applyPatch } from "diff";
-import { computeChangeDiff, pruneChangeDiffs, renderDiffSection } from "./change-diff.js";
+import {
+  computeChangeDiff,
+  isDiffBaseUsable,
+  pruneChangeDiffs,
+  renderDiffSection,
+  reportableChangeDiff,
+} from "./change-diff.js";
+import { sha256 } from "./hash.js";
 import type { ChangeDiff, Manifest, FileEntry, LogicalKey } from "../types.js";
 
 const HASH_A = "a".repeat(64);
@@ -245,5 +252,33 @@ describe("pruneChangeDiffs", () => {
     assert.equal(manifest.entries["a"]!.changeDiff!.pruned, true);
     assert.equal(manifest.entries["b"]!.changeDiff!.text, "");
     assert.equal(manifest.entries["b"]!.changeDiff!.pruned, true);
+  });
+});
+
+describe("isDiffBaseUsable", () => {
+  test("살아 있는 직전 엔트리와 해시가 같은 base 만 쓸 수 있다", () => {
+    const base = Buffer.from("v1");
+    const live = { ...makeEntry(undefined), contentHash: sha256(base) };
+    assert.equal(isDiffBaseUsable(base, live), true);
+    assert.equal(isDiffBaseUsable(Buffer.from("v0"), live), false);
+    assert.equal(isDiffBaseUsable(null, live), false);
+    assert.equal(isDiffBaseUsable(null, undefined), true);
+    assert.equal(isDiffBaseUsable(null, { ...live, deleted: true }), true);
+  });
+});
+
+describe("reportableChangeDiff", () => {
+  test("해시가 다른 unified +0 -0 만 정보 없음으로 바꾼다", () => {
+    const zero = { added: 0, removed: 0, text: "" };
+    assert.equal(reportableChangeDiff(makeDiff(zero)), null);
+    assert.equal(reportableChangeDiff(undefined), null);
+    for (const diff of [
+      makeDiff(),
+      makeDiff({ ...zero, contentHash: HASH_A }),
+      makeDiff({ ...zero, format: "binary" }),
+      makeDiff({ ...zero, format: "deleted" }),
+    ]) {
+      assert.equal(reportableChangeDiff(diff), diff);
+    }
   });
 });

@@ -1,7 +1,8 @@
 // push 가 만든 콘텐츠 변화를 기계 diff 로 산출하고, 매니페스트 총량 예산에 맞춰 정리한다.
 // advisory 데이터 — 동기화 정확성 판정에 쓰지 않는다. 구버전이 strip 해도 무해해야 한다.
 import { createTwoFilesPatch, structuredPatch } from "diff";
-import type { ChangeDiff, Manifest, Sha256Hex, EpochMs } from "../types.js";
+import { sha256 } from "./hash.js";
+import type { ChangeDiff, FileEntry, Manifest, Sha256Hex, EpochMs } from "../types.js";
 
 /** 키당 diff 본문 상한(바이트). 초과분은 잘리고 truncated=true. */
 export const MAX_DIFF_BYTES_PER_KEY = 4096;
@@ -92,6 +93,18 @@ export function computeChangeDiff(
     truncated,
     text,
   };
+}
+
+export function isDiffBaseUsable(base: Buffer | null, prevEntry: FileEntry | undefined): boolean {
+  if (!prevEntry || prevEntry.deleted) return true;
+  return base !== null && sha256(base) === prevEntry.contentHash;
+}
+
+export function reportableChangeDiff(diff: ChangeDiff | null | undefined): ChangeDiff | null {
+  if (!diff) return null;
+  const contradictory =
+    diff.format === "unified" && diff.added === 0 && diff.removed === 0 && diff.baseHash !== diff.contentHash;
+  return contradictory ? null : diff;
 }
 
 /** 사이드카·보고용 사람 읽는 표현. 본문이 없는 사유를 사유대로 구분해 적는다. */

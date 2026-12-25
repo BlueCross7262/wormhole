@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   tokenizeHome,
   detokenizeHome,
+  restoreHome,
   extractSharedSubset,
   threeWayMerge,
   normalizeSettingsForSync,
@@ -562,3 +563,38 @@ describe("threeWayMerge — excludes", () => {
   });
 });
 
+
+describe("restoreHome", () => {
+  const H = "C:\\Users\\me";
+
+  test("로컬에 있던 문자열은 로컬 표기로, 없던 경로는 / 로 복원한다", () => {
+    const local = { a: `${H}\\x`, b: ["C:/Users/me/y"], c: "~/z" };
+    assert.deepEqual(
+      restoreHome({ p: "${HOME}/x", q: ["${HOME}/y", "${HOME}/z", "${HOME}/new"], n: 1 }, H, local),
+      { p: `${H}\\x`, q: ["C:/Users/me/y", "~/z", "C:/Users/me/new"], n: 1 },
+    );
+  });
+
+  test("같은 경로가 두 표기로 있으면 순서와 무관하게 역슬래시를 쓴다", () => {
+    for (const local of [["C:/Users/me/x", `${H}\\x`], [`${H}\\x`, "C:/Users/me/x"]]) {
+      assert.equal(restoreHome("${HOME}/x", H, local), `${H}\\x`);
+    }
+  });
+
+  test("경로가 둘인 명령도 토큰화 전 글자로 되돌린다", () => {
+    const cmd = `node ${H}\\a.js --cfg ${H}\\b.json`;
+    assert.equal(restoreHome(tokenizeHome(cmd, H), H, [cmd]), cmd);
+  });
+
+  test("home 이 비면 토큰을 그대로 둔다", () => {
+    assert.equal(restoreHome("${HOME}/x", "", ["~/x"]), "${HOME}/x");
+  });
+
+  test("금지 키는 결과와 표기 표에 들어가지 않는다", () => {
+    const value = JSON.parse('{"__proto__":{"x":1},"p":"${HOME}/x"}');
+    const local = JSON.parse('{"__proto__":{"x":"~/x"}}');
+    const out = restoreHome(value, H, local) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(out), ["p"]);
+    assert.equal(out.p, "C:/Users/me/x");
+  });
+});

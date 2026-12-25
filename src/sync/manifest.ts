@@ -290,9 +290,10 @@ export class ManifestStore {
     if (!existing) return null;
     if (existing.deleted) return existing;
 
+    const { changeDiff: _previousDiff, ...previous } = existing;
     // deleted 는 "gen N 의 콘텐츠가 사라짐" 이므로 baseHash·contentHash 가 모두 직전 해시다.
     const entry: FileEntry = {
-      ...existing,
+      ...previous,
       generation: existing.generation + 1,
       lastModifiedBy: machineId,
       deleted: true,

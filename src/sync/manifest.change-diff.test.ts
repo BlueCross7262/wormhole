@@ -167,6 +167,14 @@ describe("tombstoneEntry — changeDiff", () => {
     assert.equal(entry!.changeDiff?.removed, 3);
   });
 
+  test("diff 가 없으면 이전 세대의 diff 를 남기지 않는다", () => {
+    const manifest = ManifestStore.empty(MACHINE_A);
+    ManifestStore.upsertEntry(manifest, "a.md", makeHash(5), 10, 100, MACHINE_A, makeDiff());
+    const entry = ManifestStore.tombstoneEntry(manifest, "a.md", MACHINE_B, null);
+    assert.equal(entry!.deleted, true);
+    assert.equal(entry!.changeDiff, undefined);
+  });
+
   test("엔트리가 없으면 null 이고 diff 도 만들지 않는다", () => {
     const manifest = ManifestStore.empty(MACHINE_A);
     const entry = ManifestStore.tombstoneEntry(manifest, "ghost.md", MACHINE_A, makeDiff());

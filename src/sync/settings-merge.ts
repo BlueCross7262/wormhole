@@ -75,6 +75,33 @@ export function detokenizeHome(value: unknown, home: string): unknown {
   return value;
 }
 
+function mapStrings(value: unknown, fn: (s: string) => unknown): unknown {
+  if (typeof value === "string") return fn(value);
+  if (Array.isArray(value)) return value.map((v) => mapStrings(v, fn));
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (!isForbiddenKey(k)) out[k] = mapStrings(v, fn);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function restoreHome(value: unknown, home: string, local: unknown): unknown {
+  if (home === "") return value;
+  const originals = new Map<string, string>();
+  mapStrings(local, (s) => {
+    const token = tokenizeHome(s, home) as string;
+    const known = originals.get(token);
+    if (token !== s && (known === undefined || (s.includes("\\") && !known.includes("\\")))) {
+      originals.set(token, s);
+    }
+    return s;
+  });
+  return mapStrings(value, (s) => originals.get(s) ?? detokenizeHome(s, home));
+}
+
 // 제외 경로 매칭. 패턴은 dot-path 이며 세그먼트 하나를 '*' 로 대체할 수 있다.
 // 'model' 은 최상위 model 만, 'env.*' 는 env 바로 아래 한 단계만 매치한다.
 // 세그먼트 수가 다르면 매치하지 않는다 — 'env' 패턴은 env 서브트리를 통째로 제외한다.
@@ -384,8 +411,18 @@ export function mergeClaudeJsonForPull(
     remote = {};
   }
 
+  let local: Record<string, unknown> | null = null;
+  if (localRaw !== null) {
+    try {
+      const parsed = JSON.parse(localRaw);
+      if (isPlainObject(parsed)) local = structuredCloneSafe(parsed);
+    } catch {
+      local = null;
+    }
+  }
+
   // 원격은 ${HOME} 토큰 공간 → 이 머신 home 절대경로로 복원.
-  if (home) remote = detokenizeHome(remote, home) as Record<string, unknown>;
+  remote = restoreHome(remote, home, local?.mcpServers) as Record<string, unknown>;
 
   // 원격 mcpServers env 의 시크릿 방어적 strip(push 측에서 이미 strip됐지만 이중 방어).
   const remoteServers = remote.mcpServers;
@@ -399,16 +436,6 @@ export function mergeClaudeJsonForPull(
           delete (env as Record<string, unknown>)[envKey];
         }
       }
-    }
-  }
-
-  let local: Record<string, unknown> | null = null;
-  if (localRaw !== null) {
-    try {
-      const parsed = JSON.parse(localRaw);
-      if (isPlainObject(parsed)) local = structuredCloneSafe(parsed);
-    } catch {
-      local = null;
     }
   }
 

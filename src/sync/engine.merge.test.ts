@@ -148,7 +148,6 @@ describe("M1: 서로 다른 키 충돌 -> merge 는 합집합 채택, base=remot
     await writeHomeFile(b, SETTINGS_KEY, JSON.stringify({ shared: "v1", onlyB: "bVal" }));
     await b.engine.push();
 
-    const homeFwd = a.home.split(/[\\/]/).join("/");
     const A_LOCAL = {
       shared: "v1",
       onlyA: "aVal",
@@ -180,10 +179,10 @@ describe("M1: 서로 다른 키 충돌 -> merge 는 합집합 채택, base=remot
         shared: "v1",
         onlyA: "aVal",
         onlyB: "bVal",
-        tildeCmd: `${homeFwd}/x`,
-        backslashCmd: `${homeFwd}/sub/dir/file.js`,
+        tildeCmd: A_LOCAL.tildeCmd,
+        backslashCmd: A_LOCAL.backslashCmd,
       },
-      "merged local must be exact union with home-path realization",
+      "merged local must be exact union with local home-path spelling",
     );
 
     const remotePlainAfter = await enginePrivate(a).downloadBlob(SETTINGS_KEY);

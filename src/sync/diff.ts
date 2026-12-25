@@ -15,6 +15,7 @@ import type {
   SyncState,
   LogicalKey,
 } from "../types.js";
+import { reportableChangeDiff } from "./change-diff.js";
 
 // 단일 키 판정. remoteEntry/syncedGeneration 부재(undefined)는 ABSENT 의미.
 export function classifyKey(
@@ -101,6 +102,25 @@ export function classifyKey(
   };
 }
 
+export function toConflictItem(
+  logicalKey: LogicalKey,
+  localHash: string | null,
+  remoteEntry: FileEntry | undefined,
+): ConflictItem {
+  // 대부분 remoteEntry 가 존재하나, 원격이 base 에 있던 키를 tombstone 없이 드롭한 경우
+  // undefined 일 수 있다 — 이때는 원격 삭제 충돌로 안전 처리한다.
+  const remoteIsGone = remoteEntry === undefined || remoteEntry.deleted === true;
+  return {
+    logicalKey,
+    localHash,
+    remoteHash: remoteIsGone ? null : remoteEntry.contentHash,
+    remoteMachineId: remoteEntry?.lastModifiedBy ?? "unknown",
+    remoteGeneration: remoteEntry?.generation ?? 0,
+    isDeletionConflict: remoteIsGone || localHash === null,
+    remoteChangeDiff: reportableChangeDiff(remoteEntry?.changeDiff),
+  };
+}
+
 // 전체 상태 계산. 로컬 + 원격 매니페스트 + baseline 합집합 키를 순회.
 export function computeStatus(input: DiffInput): SyncStatus {
   const { local, manifest, state, machineId } = input;
@@ -131,20 +151,7 @@ export function computeStatus(input: DiffInput): SyncStatus {
     items.push(item);
 
     if (item.kind === "conflict") {
-      // 대부분 remoteEntry 가 존재하나, 원격이 base 에 있던 키를 tombstone 없이 드롭한 경우
-      // undefined 일 수 있다 — 이때는 원격 삭제 충돌로 안전 처리한다.
-      const re = remoteEntry;
-      const remoteIsGone = re === undefined || re.deleted === true;
-      const isDeletionConflict = remoteIsGone || localHash === null;
-      conflicts.push({
-        logicalKey,
-        localHash,
-        remoteHash: remoteIsGone ? null : re!.contentHash,
-        remoteMachineId: re?.lastModifiedBy ?? "unknown",
-        remoteGeneration: re?.generation ?? 0,
-        isDeletionConflict,
-        remoteChangeDiff: re?.changeDiff ?? null,
-      });
+      conflicts.push(toConflictItem(logicalKey, localHash, remoteEntry));
     }
   }
 
