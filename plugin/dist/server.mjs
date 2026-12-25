@@ -33270,7 +33270,7 @@ var EMPTY_COMPLETION_RESULT = {
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 function resolveVersion() {
-  if (true) return "0.5.36";
+  if (true) return "0.5.37";
   try {
     const pkgPath = fileURLToPath(new URL("../package.json", import.meta.url));
     const pkg = JSON.parse(readFileSync(pkgPath, "utf-8"));
@@ -49729,6 +49729,27 @@ function splitLines(text) {
   return result;
 }
 
+// src/sync/hash.ts
+import * as crypto3 from "crypto";
+import * as fs5 from "fs/promises";
+function sha2563(data) {
+  return crypto3.createHash("sha256").update(data).digest("hex");
+}
+async function hashFile(absPath) {
+  try {
+    const buf = await fs5.readFile(absPath);
+    return sha2563(buf);
+  } catch {
+    return null;
+  }
+}
+function blobHash(logicalKey) {
+  return sha2563(logicalKey);
+}
+function blobName(logicalKey) {
+  return `${blobHash(logicalKey)}.age`;
+}
+
 // src/sync/change-diff.ts
 var MAX_DIFF_BYTES_PER_KEY = 4096;
 var MAX_TOTAL_DIFF_BYTES = 262144;
@@ -49784,6 +49805,15 @@ function computeChangeDiff(baseText, nextText, opts) {
     text
   };
 }
+function isDiffBaseUsable(base, prevEntry) {
+  if (!prevEntry || prevEntry.deleted) return true;
+  return base !== null && sha2563(base) === prevEntry.contentHash;
+}
+function reportableChangeDiff(diff) {
+  if (!diff) return null;
+  const contradictory = diff.format === "unified" && diff.added === 0 && diff.removed === 0 && diff.baseHash !== diff.contentHash;
+  return contradictory ? null : diff;
+}
 function renderDiffSection(diff) {
   if (!diff) return "(\uC815\uBCF4 \uC5C6\uC74C \u2014 \uC774 \uCABD \uBCC0\uACBD diff \uB97C \uAD6C\uD560 \uC218 \uC5C6\uC74C)";
   const stat3 = `+${diff.added} -${diff.removed} (format=${diff.format})`;
@@ -49820,27 +49850,6 @@ function pruneChangeDiffs(manifest, maxTotalBytes) {
     diff.text = "";
     diff.pruned = true;
   }
-}
-
-// src/sync/hash.ts
-import * as crypto3 from "crypto";
-import * as fs5 from "fs/promises";
-function sha2563(data) {
-  return crypto3.createHash("sha256").update(data).digest("hex");
-}
-async function hashFile(absPath) {
-  try {
-    const buf = await fs5.readFile(absPath);
-    return sha2563(buf);
-  } catch {
-    return null;
-  }
-}
-function blobHash(logicalKey) {
-  return sha2563(logicalKey);
-}
-function blobName(logicalKey) {
-  return `${blobHash(logicalKey)}.age`;
 }
 
 // src/sync/reasons.ts
@@ -50151,8 +50160,9 @@ var ManifestStore = class {
     const existing = manifest.entries[logicalKey];
     if (!existing) return null;
     if (existing.deleted) return existing;
+    const { changeDiff: _previousDiff, ...previous } = existing;
     const entry = {
-      ...existing,
+      ...previous,
       generation: existing.generation + 1,
       lastModifiedBy: machineId,
       deleted: true,
@@ -51085,6 +51095,18 @@ function classifyKey(logicalKey, localHash, baseHash, remoteEntry, syncedGenerat
     remoteGeneration
   };
 }
+function toConflictItem(logicalKey, localHash, remoteEntry) {
+  const remoteIsGone = remoteEntry === void 0 || remoteEntry.deleted === true;
+  return {
+    logicalKey,
+    localHash,
+    remoteHash: remoteIsGone ? null : remoteEntry.contentHash,
+    remoteMachineId: remoteEntry?.lastModifiedBy ?? "unknown",
+    remoteGeneration: remoteEntry?.generation ?? 0,
+    isDeletionConflict: remoteIsGone || localHash === null,
+    remoteChangeDiff: reportableChangeDiff(remoteEntry?.changeDiff)
+  };
+}
 function computeStatus(input) {
   const { local, manifest, state, machineId } = input;
   const localMap = toLocalMap(local);
@@ -51107,18 +51129,7 @@ function computeStatus(input) {
     );
     items.push(item);
     if (item.kind === "conflict") {
-      const re = remoteEntry;
-      const remoteIsGone = re === void 0 || re.deleted === true;
-      const isDeletionConflict = remoteIsGone || localHash === null;
-      conflicts.push({
-        logicalKey,
-        localHash,
-        remoteHash: remoteIsGone ? null : re.contentHash,
-        remoteMachineId: re?.lastModifiedBy ?? "unknown",
-        remoteGeneration: re?.generation ?? 0,
-        isDeletionConflict,
-        remoteChangeDiff: re?.changeDiff ?? null
-      });
+      conflicts.push(toConflictItem(logicalKey, localHash, remoteEntry));
     }
   }
   const summary = summarize(items);
@@ -51539,6 +51550,31 @@ function detokenizeHome(value, home) {
   }
   return value;
 }
+function mapStrings(value, fn) {
+  if (typeof value === "string") return fn(value);
+  if (Array.isArray(value)) return value.map((v) => mapStrings(v, fn));
+  if (isPlainObject4(value)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (!isForbiddenKey(k)) out[k] = mapStrings(v, fn);
+    }
+    return out;
+  }
+  return value;
+}
+function restoreHome(value, home, local) {
+  if (home === "") return value;
+  const originals = /* @__PURE__ */ new Map();
+  mapStrings(local, (s2) => {
+    const token = tokenizeHome(s2, home);
+    const known = originals.get(token);
+    if (token !== s2 && (known === void 0 || s2.includes("\\") && !known.includes("\\"))) {
+      originals.set(token, s2);
+    }
+    return s2;
+  });
+  return mapStrings(value, (s2) => originals.get(s2) ?? detokenizeHome(s2, home));
+}
 function isExcludedPath(segments, excludes) {
   for (const pattern of excludes) {
     const pat = pattern.split(".");
@@ -51747,7 +51783,16 @@ function mergeClaudeJsonForPull(localRaw, remoteContent, allowlist, home = "") {
   } catch {
     remote = {};
   }
-  if (home) remote = detokenizeHome(remote, home);
+  let local = null;
+  if (localRaw !== null) {
+    try {
+      const parsed = JSON.parse(localRaw);
+      if (isPlainObject4(parsed)) local = structuredCloneSafe(parsed);
+    } catch {
+      local = null;
+    }
+  }
+  remote = restoreHome(remote, home, local?.mcpServers);
   const remoteServers = remote.mcpServers;
   if (isPlainObject4(remoteServers)) {
     for (const [, serverVal] of Object.entries(remoteServers)) {
@@ -51759,15 +51804,6 @@ function mergeClaudeJsonForPull(localRaw, remoteContent, allowlist, home = "") {
           delete env[envKey];
         }
       }
-    }
-  }
-  let local = null;
-  if (localRaw !== null) {
-    try {
-      const parsed = JSON.parse(localRaw);
-      if (isPlainObject4(parsed)) local = structuredCloneSafe(parsed);
-    } catch {
-      local = null;
     }
   }
   if (local === null) {
@@ -52354,25 +52390,18 @@ var SyncEngine = class {
       }
       await this.uploadBlob(key, content);
       const baseForDiff = await this.readBaseSnapshotBuffer(key);
-      const prevEntry = manifest.entries[key];
-      if (baseForDiff !== null && prevEntry && !prevEntry.deleted) {
-        const baseSnapHash = sha2563(baseForDiff);
-        if (baseSnapHash !== prevEntry.contentHash) {
-          this.logger?.warn(
-            `[engine] changeDiff: base \uC2A4\uB0C5\uC0F7\uC774 \uC6D0\uACA9 \uC5D4\uD2B8\uB9AC\uC640 \uBD88\uC77C\uCE58 \u2014 diff \uBCF8\uBB38\uC774 \uBD80\uC815\uD655\uD560 \uC218 \uC788\uC74C ${key} base=${baseSnapHash.slice(0, 8)} remote=${prevEntry.contentHash.slice(0, 8)}`
-          );
-        }
+      const baseUsable = isDiffBaseUsable(baseForDiff, manifest.entries[key]);
+      if (!baseUsable) {
+        this.logger?.warn(
+          `[engine] changeDiff: base \uC2A4\uB0C5\uC0F7\uC774 \uC6D0\uACA9 \uC5D4\uD2B8\uB9AC\uC640 \uBD88\uC77C\uCE58 \u2014 diff \uB97C \uB0A8\uAE30\uC9C0 \uC54A\uC74C ${key} base=${baseForDiff === null ? "\uC5C6\uC74C" : sha2563(baseForDiff).slice(0, 8)} remote=${manifest.entries[key]?.contentHash.slice(0, 8)}`
+        );
       }
-      const changeDiff = computeChangeDiff(
-        baseForDiff === null ? null : this.normalizeForDiff(key, baseForDiff.toString("utf-8")),
-        content.toString("utf-8"),
-        {
-          maxBytes: MAX_DIFF_BYTES_PER_KEY,
-          baseHash: null,
-          contentHash,
-          now: Date.now()
-        }
-      );
+      const changeDiff = baseUsable ? computeChangeDiff(baseForDiff?.toString("utf-8") ?? null, content.toString("utf-8"), {
+        maxBytes: MAX_DIFF_BYTES_PER_KEY,
+        baseHash: null,
+        contentHash,
+        now: Date.now()
+      }) : null;
       const entry = ManifestStore.upsertEntry(
         manifest,
         key,
@@ -52395,16 +52424,12 @@ var SyncEngine = class {
       const key = item.logicalKey;
       const generationBefore = manifest.entries[key]?.generation;
       const baseForDiff = await this.readBaseSnapshotBuffer(key);
-      const deleteDiff = computeChangeDiff(
-        baseForDiff === null ? null : this.normalizeForDiff(key, baseForDiff.toString("utf-8")),
-        null,
-        {
-          maxBytes: MAX_DIFF_BYTES_PER_KEY,
-          baseHash: null,
-          contentHash: "",
-          now: Date.now()
-        }
-      );
+      const deleteDiff = isDiffBaseUsable(baseForDiff, manifest.entries[key]) ? computeChangeDiff(baseForDiff?.toString("utf-8") ?? null, null, {
+        maxBytes: MAX_DIFF_BYTES_PER_KEY,
+        baseHash: null,
+        contentHash: "",
+        now: Date.now()
+      }) : null;
       const entry = ManifestStore.tombstoneEntry(manifest, key, this.machineId, deleteDiff);
       postCommit.push(async () => {
         await this.removeBaseSnapshot(key);
@@ -52588,6 +52613,7 @@ var SyncEngine = class {
     const backupRoot = path12.join(this.backupsDir, runTs);
     const applied = [];
     const removed = [];
+    const lateConflicts = [];
     const nextState = { ...state };
     const backedUp = [];
     try {
@@ -52610,7 +52636,18 @@ var SyncEngine = class {
         const backupPath = await this.backupFile(absPath, key, backupRoot);
         backedUp.push({ key, absPath, backupPath });
         if (isSettingsKey(key)) {
-          await this.applyPullSettings(key, absPath, plain, entry, nextState);
+          const conflict = await this.applyPullSettings(
+            key,
+            absPath,
+            plain,
+            entry,
+            item.localHash,
+            nextState
+          );
+          if (conflict !== null) {
+            lateConflicts.push(conflict);
+            return;
+          }
         } else if (isClaudeJsonKey(key)) {
           await this.applyPullClaudeJson(key, absPath, plain, entry, nextState);
         } else {
@@ -52648,16 +52685,17 @@ var SyncEngine = class {
     }
     await this.removeEmptyParents(removed);
     const hadBackup = backedUp.some((b) => b.backupPath !== null);
+    const conflicts = [...status.conflicts, ...lateConflicts];
     const reasons = await this.collectReasons(
       remoteManifest,
-      [...applied, ...removed, ...status.conflicts.map((c) => c.logicalKey)],
+      [...applied, ...removed, ...conflicts.map((c) => c.logicalKey)],
       state
     );
     const result = {
       dryRun: false,
       applied,
       removed,
-      conflicts: status.conflicts,
+      conflicts,
       backupDir: hadBackup ? backupRoot : null,
       ...reasons ? { reasons } : {}
     };
@@ -52736,7 +52774,14 @@ var SyncEngine = class {
           if (isClaudeJsonKey(key)) {
             await this.applyPullClaudeJson(key, absPath, plain, entry, nextState);
           } else if (isSettingsKey(key)) {
-            await this.applyForceDownSettings(key, absPath, plain, entry, nextState);
+            await this.applyForceDownSettings(
+              key,
+              absPath,
+              await this.readTextFile(absPath),
+              plain,
+              entry,
+              nextState
+            );
           } else {
             await this.atomicWriteFile(absPath, plain);
             await this.writeBaseSnapshot(key, plain);
@@ -52796,38 +52841,41 @@ var SyncEngine = class {
       backupDir: hadBackup ? backupRoot : null
     };
   }
-  /** settings.json pull: 원격 shared subset 을 로컬에 3-way 머지(로컬고유키 보존). */
-  async applyPullSettings(key, absPath, remotePlain, entry, nextState) {
-    const home = this.config.home;
-    const remoteShared = this.parseJson(remotePlain.toString("utf-8")) ?? {};
-    const localReal = await this.readJsonFile(absPath) ?? {};
-    const localObj = home ? tokenizeHome(localReal, home) : localReal;
-    const baseShared = await this.readBaseSnapshotJson(key) ?? {};
-    const result = threeWayMerge(localObj, remoteShared, baseShared, this.settingsExclude());
-    const mergedReal = home ? detokenizeHome(result.merged, home) : result.merged;
-    const mergedText = JSON.stringify(mergedReal, null, 2);
-    await this.atomicWriteFile(absPath, mergedText);
-    const sharedText = JSON.stringify(result.sharedSubset, null, 2);
-    await this.writeBaseSnapshot(key, sharedText);
-    nextState[key] = {
-      syncedHash: entry.contentHash,
-      syncedGeneration: entry.generation
-    };
+  /** settings.json pull: 원격 채택(로컬고유키 보존). scan 뒤 바뀐 로컬은 3-way 머지, 불가하면 충돌 반환. */
+  async applyPullSettings(key, absPath, remotePlain, entry, scannedHash, nextState) {
+    const localRaw = await this.readTextFile(absPath);
+    const localHash = localRaw === null ? null : normalizeSettingsForSync(localRaw, this.config.home, this.settingsExclude()).hash;
+    if (localHash === scannedHash) {
+      await this.applyForceDownSettings(key, absPath, localRaw, remotePlain, entry, nextState);
+      return null;
+    }
+    const localReal = localRaw === null ? null : this.parseJson(localRaw);
+    const baseShared = await this.readBaseSnapshotJson(key);
+    if (localReal !== null && baseShared !== null) {
+      const remoteShared = this.parseJson(remotePlain.toString("utf-8")) ?? {};
+      const { merged, hasConflict } = this.mergeSettings(localReal, remoteShared, baseShared);
+      if (!hasConflict) {
+        await this.adoptSettings(key, absPath, localReal, merged, remotePlain, entry, nextState);
+        return null;
+      }
+    }
+    return toConflictItem(key, localHash, entry);
   }
-  async applyForceDownSettings(key, absPath, remotePlain, entry, nextState) {
-    const home = this.config.home;
+  async applyForceDownSettings(key, absPath, localRaw, remotePlain, entry, nextState) {
+    const localReal = (localRaw === null ? null : this.parseJson(localRaw)) ?? {};
     const remoteShared = this.parseJson(remotePlain.toString("utf-8")) ?? {};
-    const localReal = await this.readJsonFile(absPath) ?? {};
-    const localObj = home ? tokenizeHome(localReal, home) : localReal;
-    const excludes = this.settingsExclude();
-    const baseShared = extractSharedSubset(localObj, excludes);
-    const result = threeWayMerge(localObj, remoteShared, baseShared, excludes);
-    const mergedReal = home ? detokenizeHome(result.merged, home) : result.merged;
+    const localObj = tokenizeHome(localReal, this.config.home);
+    const { merged } = this.mergeSettings(localReal, remoteShared, localObj);
+    await this.adoptSettings(key, absPath, localReal, merged, remotePlain, entry, nextState);
+  }
+  mergeSettings(localReal, remoteShared, baseShared) {
+    const localObj = tokenizeHome(localReal, this.config.home);
+    return threeWayMerge(localObj, remoteShared, baseShared, this.settingsExclude());
+  }
+  async adoptSettings(key, absPath, localReal, merged, remotePlain, entry, nextState) {
+    const mergedReal = restoreHome(merged, this.config.home, localReal);
     await this.atomicWriteFile(absPath, JSON.stringify(mergedReal, null, 2));
-    await this.writeBaseSnapshot(
-      key,
-      JSON.stringify(extractSharedSubset(remoteShared, excludes), null, 2)
-    );
+    await this.writeBaseSnapshot(key, this.normalizeSnapshot(key, remotePlain, ""));
     nextState[key] = { syncedHash: entry.contentHash, syncedGeneration: entry.generation };
   }
   // .claude.json pull 적용: 원격 mcpServers 만 로컬에 머지하되 mcpServers 외 나머지 키는 로컬 보존.
@@ -52986,7 +53034,7 @@ var SyncEngine = class {
         copyPathUncertain,
         mergeable,
         conflictKeys,
-        remoteChangeDiff: entry.changeDiff ?? null,
+        remoteChangeDiff: conflict.remoteChangeDiff ?? null,
         localChangeDiff: await this.computeLocalChangeDiff(key, absPath),
         ...previewReasons?.[key] ? { remoteReasons: previewReasons[key] } : {}
       });
@@ -53120,7 +53168,7 @@ var SyncEngine = class {
           await fallbackWithSidecar("adopt-failed", [], remotePlain);
           continue;
         }
-        const mergedReal = home ? detokenizeHome(mergeResult.merged, home) : mergeResult.merged;
+        const mergedReal = restoreHome(mergeResult.merged, home, localReal);
         const prevStateEntry = nextState[key];
         try {
           await this.atomicWriteFile(absPath, JSON.stringify(mergedReal, null, 2));
@@ -53186,7 +53234,14 @@ var SyncEngine = class {
         if (isClaudeJsonKey(key)) {
           await this.applyPullClaudeJson(key, absPath, remotePlain, entry, nextState);
         } else if (isSettingsKey(key)) {
-          await this.applyForceDownSettings(key, absPath, remotePlain, entry, nextState);
+          await this.applyForceDownSettings(
+            key,
+            absPath,
+            await this.readTextFile(absPath),
+            remotePlain,
+            entry,
+            nextState
+          );
         } else {
           await this.atomicWriteFile(absPath, remotePlain);
           await this.writeBaseSnapshot(key, remotePlain);
@@ -53332,7 +53387,7 @@ var SyncEngine = class {
         if (absPath !== null) {
           try {
             const content = await fs8.readFile(absPath);
-            await this.writeBaseSnapshot(key, content);
+            await this.writeBaseSnapshot(key, this.normalizeSnapshot(key, content));
           } catch {
           }
         }
@@ -53345,14 +53400,17 @@ var SyncEngine = class {
     }
     return advanced;
   }
-  /** JSON 파일 읽어 객체로. 없거나 파싱 실패 시 null. */
-  async readJsonFile(absPath) {
+  async readTextFile(absPath) {
     try {
-      const raw = await fs8.readFile(absPath, "utf-8");
-      return this.parseJson(raw);
+      return await fs8.readFile(absPath, "utf-8");
     } catch {
       return null;
     }
+  }
+  /** JSON 파일 읽어 객체로. 없거나 파싱 실패 시 null. */
+  async readJsonFile(absPath) {
+    const raw = await this.readTextFile(absPath);
+    return raw === null ? null : this.parseJson(raw);
   }
   /** 문자열 JSON 파싱. plain 객체 아니면 null. */
   parseJson(raw) {
@@ -53381,15 +53439,25 @@ var SyncEngine = class {
   }
   /** base 스냅샷을 JSON 으로 읽기(settings 3-way base). 없으면 null. */
   async readBaseSnapshotJson(key) {
-    return this.readJsonFile(this.baseSnapshotPath(key));
+    const base = await this.readBaseSnapshotBuffer(key);
+    return base === null ? null : this.parseJson(base.toString("utf-8"));
   }
-  /** base 스냅샷 원본 바이트. 없거나 읽기 실패면 null(diff 는 advisory 라 실패를 전파하지 않는다). */
+  /** base 스냅샷 정규화 바이트. 없거나 읽기 실패면 null(diff 는 advisory 라 실패를 전파하지 않는다). */
   async readBaseSnapshotBuffer(key) {
+    let raw;
     try {
-      return await fs8.readFile(this.baseSnapshotPath(key));
+      raw = await fs8.readFile(this.baseSnapshotPath(key));
     } catch {
       return null;
     }
+    if (!isSettingsKey(key) && !isClaudeJsonKey(key)) return raw;
+    const canonical = this.normalizeSnapshot(key, raw, "");
+    const synced = (await this.readState())[key]?.syncedHash;
+    return sha2563(canonical) === synced ? canonical : this.normalizeSnapshot(key, raw);
+  }
+  normalizeSnapshot(key, raw, home) {
+    if (!isSettingsKey(key) && !isClaudeJsonKey(key)) return raw;
+    return Buffer.from(this.normalizeForDiff(key, raw.toString("utf-8"), home), "utf-8");
   }
   /**
    * diff 비교용 정규화. settings.json·.claude.json 은 양쪽을 같은 정규화폼으로 맞춰야
@@ -53401,12 +53469,12 @@ var SyncEngine = class {
   settingsExclude() {
     return this.config.settingsExclude ?? DEFAULT_SETTINGS_EXCLUDE;
   }
-  normalizeForDiff(key, text) {
+  normalizeForDiff(key, text, home = this.config.home) {
     if (isSettingsKey(key)) {
-      return normalizeSettingsForSync(text, this.config.home, this.settingsExclude()).text;
+      return normalizeSettingsForSync(text, home, this.settingsExclude()).text;
     }
     if (isClaudeJsonKey(key)) {
-      return normalizeClaudeJsonForSync(text, this.config.syncMcpServers, this.config.home).text;
+      return normalizeClaudeJsonForSync(text, this.config.syncMcpServers, home).text;
     }
     return text;
   }
@@ -53425,8 +53493,8 @@ var SyncEngine = class {
       nextText = null;
     }
     if (base === null && nextText === null) return null;
-    const baseText = base === null ? null : this.normalizeForDiff(key, base.toString("utf-8"));
-    const baseHash = baseText === null ? null : sha2563(Buffer.from(baseText, "utf-8"));
+    const baseText = base === null ? null : base.toString("utf-8");
+    const baseHash = base === null ? null : sha2563(base);
     return computeChangeDiff(baseText, nextText, {
       maxBytes,
       baseHash,
