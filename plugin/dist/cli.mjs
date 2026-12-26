@@ -34773,6 +34773,21 @@ var SyncEngine = class {
       ...reasons ? { reasons } : {}
     };
   }
+  inScopeRemoteItems(items, manifest) {
+    const homeRootKeys = new Set(Object.keys(this.config.homeRootTargets ?? {}));
+    return items.filter(
+      (i2) => (i2.kind === "remoteAdded" || i2.kind === "remoteModified") && !manifest.entries[i2.logicalKey]?.scopeExcluded && (homeRootKeys.has(i2.logicalKey) || isKeyInScope(i2.logicalKey, this.config.targets) || Boolean(this.config.skills_keyword) && isSkillSubscribeKey(i2.logicalKey, this.config.targets))
+    );
+  }
+  /** 원격 엔트리가 tombstone 없이 사라진 키 — 적용도 삭제도 하지 않으므로 눈에 띄게 남긴다. */
+  warnRemoteMissing(missingKeys) {
+    if (missingKeys.length === 0) return;
+    const head = missingKeys.slice(0, 5).join(", ");
+    const tail = missingKeys.length > 5 ? ` \uC678 ${missingKeys.length - 5}\uAC74` : "";
+    this.logger?.warn(
+      `[engine] pull: \uC6D0\uACA9 \uB9E4\uB2C8\uD398\uC2A4\uD2B8\uC5D0 \uC5D4\uD2B8\uB9AC \uBD80\uC7AC ${missingKeys.length}\uAC74 \u2014 \uC801\uC6A9\xB7\uC0AD\uC81C \uBAA8\uB450 \uD558\uC9C0 \uC54A\uC74C: ${head}${tail}`
+    );
+  }
   /** pull 1회 — fast-forward 적용 + tombstone 삭제 + 충돌 정책. 백업/롤백. */
   async runPull(secondPass = false) {
     if (!secondPass) this.createdDirs.clear();
@@ -34788,22 +34803,12 @@ var SyncEngine = class {
       state,
       machineId: this.machineId
     });
-    const homeRootKeys = new Set(Object.keys(this.config.homeRootTargets ?? {}));
-    const scopedApply = status.items.filter(
-      (i2) => (i2.kind === "remoteAdded" || i2.kind === "remoteModified") && !remoteManifest?.entries[i2.logicalKey]?.scopeExcluded && (homeRootKeys.has(i2.logicalKey) || isKeyInScope(i2.logicalKey, this.config.targets) || Boolean(this.config.skills_keyword) && isSkillSubscribeKey(i2.logicalKey, this.config.targets))
-    );
+    const scopedApply = this.inScopeRemoteItems(status.items, remoteManifest);
     const deferSettings = !secondPass && this.reloadConfig !== void 0 && scopedApply.some((i2) => isConfigJsonKey(i2.logicalKey));
     const toApply = deferSettings ? scopedApply.filter((i2) => !isSettingsKey(i2.logicalKey)) : scopedApply;
     const toRemove = status.items.filter((i2) => i2.kind === "remoteDeleted");
     const convergedItems = status.items.filter((i2) => i2.kind === "converged");
-    const missingKeys = status.summary.remoteMissing;
-    if (missingKeys.length > 0) {
-      const head = missingKeys.slice(0, 5).join(", ");
-      const tail = missingKeys.length > 5 ? ` \uC678 ${missingKeys.length - 5}\uAC74` : "";
-      this.logger?.warn(
-        `[engine] pull: \uC6D0\uACA9 \uB9E4\uB2C8\uD398\uC2A4\uD2B8\uC5D0 \uC5D4\uD2B8\uB9AC \uBD80\uC7AC ${missingKeys.length}\uAC74 \u2014 \uC801\uC6A9\xB7\uC0AD\uC81C \uBAA8\uB450 \uD558\uC9C0 \uC54A\uC74C: ${head}${tail}`
-      );
-    }
+    this.warnRemoteMissing(status.summary.remoteMissing);
     if (toApply.length === 0 && toRemove.length === 0 && convergedItems.length === 0) {
       const conflictReasons = await this.collectReasons(
         remoteManifest,
@@ -35843,14 +35848,20 @@ var SyncEngine = class {
         }
       }
     }
-    return { remoteManifest, pulledSettings, status };
+    return { remoteManifest, pulledSettings, status, local, state };
   }
-  /** 단일 락 파이프라인: fetch(manifest-only) → install-check → withLock(재검증→pull→push).
+  async hasSyncWork(manifest, status, local, state) {
+    const idleKinds = ["unchanged", "remoteMissing", "remoteAdded", "remoteModified"];
+    if (status.items.some((i2) => !idleKinds.includes(i2.kind))) return true;
+    if (this.inScopeRemoteItems(status.items, manifest).length > 0) return true;
+    return (await this.purgeDescopedKeys(local, state, manifest)).length > 0;
+  }
+  /** 단일 락 파이프라인: fetch(manifest-only) → install-check → 할 일이 없으면 락 없이 종료 → withLock(재검증→pull→push).
    *  미설치 플러그인 참조 시 `{aborted: true, missing}` 반환.
    */
   async syncAtomic(opts) {
     const { pluginsDir, policy, reasons } = opts;
-    const { pulledSettings } = await this.fetchRemote();
+    const { remoteManifest, pulledSettings, status, local, state } = await this.fetchRemote();
     const prereqScope = await this.readPrereqScope();
     const prereq = checkInstallPrereqs(pulledSettings, pluginsDir, prereqScope);
     if (!prereq.ok) {
@@ -35859,6 +35870,21 @@ var SyncEngine = class {
         reason: "missing-plugins",
         missing: prereq.missing,
         ...buildPluginInstallGuidance(prereq.missing, pulledSettings, pluginsDir)
+      };
+    }
+    if (remoteManifest !== null && !reasons?.length && !await this.hasSyncWork(remoteManifest, status, local, state)) {
+      this.warnRemoteMissing(status.summary.remoteMissing);
+      return {
+        aborted: false,
+        pull: { dryRun: false, applied: [], removed: [], conflicts: [], backupDir: null },
+        push: {
+          dryRun: false,
+          pushed: [],
+          deleted: [],
+          skipped: status.summary.unchanged.length,
+          manifestGeneration: remoteManifest.manifestGeneration,
+          conflicts: []
+        }
       };
     }
     return this.mutex.runExclusive(
@@ -36123,7 +36149,7 @@ import * as nodePath from "node:path";
 import { readFileSync as readFileSync5 } from "node:fs";
 import { fileURLToPath } from "node:url";
 function resolveVersion() {
-  if (true) return "0.5.37";
+  if (true) return "0.5.38";
   try {
     const pkgPath = fileURLToPath(new URL("../package.json", import.meta.url));
     const pkg = JSON.parse(readFileSync5(pkgPath, "utf-8"));
