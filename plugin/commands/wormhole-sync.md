@@ -13,6 +13,8 @@ node ${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs sync $ARGUMENTS
 JSON 결과를 읽고 사용자에게 한국어로 요약한다.
 - `sync` 는 pull → (충돌 시 resolve) → push 순서로 실행한다.
   `sync` 는 내부적으로 `syncAtomic` 을 거친다.
+- 받을 것도 올릴 것도 없으면 `sync` 는 원격 락을 잡지 않고 바로 끝난다.
+  결과는 `aborted: false` 이고 `pull`·`push` 의 목록이 비어 있다.
 - 기본 정책은 `preserve-both` (비파괴적, 양쪽 버전 보존).
 - 덮어쓰기를 원하면 `--policy latest-wins` 를 전달한다 (`$ARGUMENTS` 에 포함).
   - 이 정책을 받은 `sync` 는 원격 최신본(마지막 push)을 채택한다.

@@ -55,7 +55,7 @@ wormhole 은 **단발 CLI 진입점** (`src/cli.ts` → `dist/cli.mjs`) 이 **�
        └──────────────────────────┘
 ```
 
-- CLI 는 매 서브커맨드 호출마다 `buildEngine(logger)` 로 엔진을 새로 조립하고 1회 작업 후 종료하는 **단발 실행** 모델이다 (상주 프로세스·세션 수명 없음). 각 호출은 자기 원격 락을 직접 획득·해제한다 (one-shot-safe).
+- CLI 는 매 서브커맨드 호출마다 `buildEngine(logger)` 로 엔진을 새로 조립하고 1회 작업 후 종료하는 **단발 실행** 모델이다 (상주 프로세스·세션 수명 없음). 원격이나 로컬 상태를 바꾸는 호출은 자기 원격 락을 직접 획득·해제한다 (one-shot-safe).
 - 진입점은 `src/cli.ts` 한 곳뿐이며, 슬래시 커맨드는 이 CLI 를 shell out 으로 호출한다. 엔진 코어 (`src/sync`, `src/crypto`, `src/webdav`) 는 진입 표면이 바뀌어도 **그대로** 다 — stdio MCP 서버에서 CLI 로 바뀐 것은 진입점 한 겹뿐이다.
 
 ### 진입점
@@ -576,6 +576,7 @@ wormhole doctor
 **원샷 동기화** — pull → (충돌 시) resolve → push 를 한 번에 수행한다.
 
 - pull 결과에 충돌이 있으면 `--policy` (기본 `preserve-both`) 로 해소한 뒤 push 한다.
+- 받을 것도 올릴 것도 없으면 원격 락을 잡지 않고 바로 끝난다. 결과 모양은 같고 목록만 비어 있다.
 - **stop-on-error** — pull / resolve 가 실패하면 push 전에 중단한다.
 - `--policy manual` 은 **금지** 다 (sync 안에서는 자동 해소가 전제이므로 에러 — 수동 해소가 필요하면 `/wormhole-resolve` 를 따로 쓴다).
 - 일상 동기화는 이 커맨드 하나면 충분하다.
@@ -621,7 +622,7 @@ wormhole 은 **명시적 단발 동기화** 모델이다. 상주 서버·자동 
 
 ### 동시 실행 안전성
 
-여러 머신·여러 호출이 동시에 떠도 안전하다 — 각 호출은 자기 원격 락을 직접 획득·해제하며 (one-shot-safe), 매니페스트 CAS 커밋 + 원격 락 (`RemoteLock`) + 프로세스 내 `AsyncMutex` 로 직렬화되기 때문이다.
+여러 머신·여러 호출이 동시에 떠도 안전하다 — 원격이나 로컬 상태를 바꾸는 호출은 자기 원격 락을 직접 획득·해제하며 (one-shot-safe), 매니페스트 CAS 커밋 + 원격 락 (`RemoteLock`) + 프로세스 내 `AsyncMutex` 로 직렬화되기 때문이다.
 
 ---
 
