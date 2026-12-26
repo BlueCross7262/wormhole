@@ -867,6 +867,29 @@ export class SyncEngine {
     };
   }
 
+  private inScopeRemoteItems(items: DiffItem[], manifest: Manifest): DiffItem[] {
+    const homeRootKeys = new Set(Object.keys(this.config.homeRootTargets ?? {}));
+    return items.filter(
+      (i) =>
+        (i.kind === "remoteAdded" || i.kind === "remoteModified") &&
+        !manifest.entries[i.logicalKey]?.scopeExcluded &&
+        (homeRootKeys.has(i.logicalKey) ||
+          isKeyInScope(i.logicalKey, this.config.targets) ||
+          (Boolean(this.config.skills_keyword) &&
+            isSkillSubscribeKey(i.logicalKey, this.config.targets))),
+    );
+  }
+
+  /** 원격 엔트리가 tombstone 없이 사라진 키 — 적용도 삭제도 하지 않으므로 눈에 띄게 남긴다. */
+  private warnRemoteMissing(missingKeys: LogicalKey[]): void {
+    if (missingKeys.length === 0) return;
+    const head = missingKeys.slice(0, 5).join(", ");
+    const tail = missingKeys.length > 5 ? ` 외 ${missingKeys.length - 5}건` : "";
+    this.logger?.warn(
+      `[engine] pull: 원격 매니페스트에 엔트리 부재 ${missingKeys.length}건 — 적용·삭제 모두 하지 않음: ${head}${tail}`,
+    );
+  }
+
   /** pull 1회 — fast-forward 적용 + tombstone 삭제 + 충돌 정책. 백업/롤백. */
   private async runPull(secondPass = false): Promise<PullResult> {
     if (!secondPass) this.createdDirs.clear();
@@ -885,16 +908,7 @@ export class SyncEngine {
       machineId: this.machineId,
     });
 
-    const homeRootKeys = new Set(Object.keys(this.config.homeRootTargets ?? {}));
-    const scopedApply = status.items.filter(
-      (i) =>
-        (i.kind === "remoteAdded" || i.kind === "remoteModified") &&
-        !(remoteManifest?.entries[i.logicalKey]?.scopeExcluded) &&
-        (homeRootKeys.has(i.logicalKey) ||
-          isKeyInScope(i.logicalKey, this.config.targets) ||
-          (Boolean(this.config.skills_keyword) &&
-            isSkillSubscribeKey(i.logicalKey, this.config.targets))),
-    );
+    const scopedApply = this.inScopeRemoteItems(status.items, remoteManifest);
     const deferSettings =
       !secondPass &&
       this.reloadConfig !== undefined &&
@@ -905,15 +919,7 @@ export class SyncEngine {
     const toRemove = status.items.filter((i) => i.kind === "remoteDeleted");
     const convergedItems = status.items.filter((i) => i.kind === "converged");
 
-    // 원격 엔트리가 tombstone 없이 사라진 키 — 적용도 삭제도 하지 않으므로 눈에 띄게 남긴다.
-    const missingKeys = status.summary.remoteMissing;
-    if (missingKeys.length > 0) {
-      const head = missingKeys.slice(0, 5).join(", ");
-      const tail = missingKeys.length > 5 ? ` 외 ${missingKeys.length - 5}건` : "";
-      this.logger?.warn(
-        `[engine] pull: 원격 매니페스트에 엔트리 부재 ${missingKeys.length}건 — 적용·삭제 모두 하지 않음: ${head}${tail}`,
-      );
-    }
+    this.warnRemoteMissing(status.summary.remoteMissing);
 
     if (toApply.length === 0 && toRemove.length === 0 && convergedItems.length === 0) {
       // 충돌만 있을 수 있음 — 정책 적용은 resolve 가 담당, pull 은 보고만.
@@ -2170,6 +2176,8 @@ export class SyncEngine {
     remoteManifest: Manifest | null;
     pulledSettings: unknown;
     status: SyncStatus;
+    local: LocalFileState[];
+    state: SyncState;
   }> {
     const remoteManifest = await this.manifestStore.read();
     const local = await this.scanWithHashes();
@@ -2191,10 +2199,24 @@ export class SyncEngine {
       }
     }
 
-    return { remoteManifest, pulledSettings, status };
+    return { remoteManifest, pulledSettings, status, local, state };
   }
 
-  /** 단일 락 파이프라인: fetch(manifest-only) → install-check → withLock(재검증→pull→push).
+  private async hasSyncWork(
+    manifest: Manifest,
+    status: SyncStatus,
+    local: LocalFileState[],
+    state: SyncState,
+  ): Promise<boolean> {
+    const { added, modified, deleted, remoteDeleted, conflicts, converged } = status.summary;
+    if ([added, modified, deleted, remoteDeleted, conflicts, converged].some((k) => k.length > 0)) {
+      return true;
+    }
+    if (this.inScopeRemoteItems(status.items, manifest).length > 0) return true;
+    return (await this.purgeDescopedKeys(local, state, manifest)).length > 0;
+  }
+
+  /** 단일 락 파이프라인: fetch(manifest-only) → install-check → 할 일이 없으면 락 없이 종료 → withLock(재검증→pull→push).
    *  미설치 플러그인 참조 시 `{aborted: true, missing}` 반환.
    */
   async syncAtomic(opts: {
@@ -2208,7 +2230,7 @@ export class SyncEngine {
   > {
     const { pluginsDir, policy, reasons } = opts;
 
-    const { pulledSettings } = await this.fetchRemote();
+    const { remoteManifest, pulledSettings, status, local, state } = await this.fetchRemote();
     const prereqScope = await this.readPrereqScope();
 
     const prereq = checkInstallPrereqs(pulledSettings, pluginsDir, prereqScope);
@@ -2218,6 +2240,26 @@ export class SyncEngine {
         reason: "missing-plugins",
         missing: prereq.missing,
         ...buildPluginInstallGuidance(prereq.missing, pulledSettings, pluginsDir),
+      };
+    }
+
+    if (
+      remoteManifest !== null &&
+      !reasons?.length &&
+      !(await this.hasSyncWork(remoteManifest, status, local, state))
+    ) {
+      this.warnRemoteMissing(status.summary.remoteMissing);
+      return {
+        aborted: false,
+        pull: { dryRun: false, applied: [], removed: [], conflicts: [], backupDir: null },
+        push: {
+          dryRun: false,
+          pushed: [],
+          deleted: [],
+          skipped: status.summary.unchanged.length,
+          manifestGeneration: remoteManifest.manifestGeneration,
+          conflicts: [],
+        },
       };
     }
 
