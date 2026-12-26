@@ -22,6 +22,7 @@ import type {
   ScannedFile,
   Manifest,
   FileEntry,
+  ChangeKind,
   ConflictItem,
   ConflictCopy,
   ConflictDetail,
@@ -2208,10 +2209,8 @@ export class SyncEngine {
     local: LocalFileState[],
     state: SyncState,
   ): Promise<boolean> {
-    const { added, modified, deleted, remoteDeleted, conflicts, converged } = status.summary;
-    if ([added, modified, deleted, remoteDeleted, conflicts, converged].some((k) => k.length > 0)) {
-      return true;
-    }
+    const idleKinds: ChangeKind[] = ["unchanged", "remoteMissing", "remoteAdded", "remoteModified"];
+    if (status.items.some((i) => !idleKinds.includes(i.kind))) return true;
     if (this.inScopeRemoteItems(status.items, manifest).length > 0) return true;
     return (await this.purgeDescopedKeys(local, state, manifest)).length > 0;
   }

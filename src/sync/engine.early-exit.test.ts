@@ -153,9 +153,13 @@ async function assertEarlyExit(
   return result;
 }
 
-async function syncWithLock(remote: LockSpyRemote, r: Replica): Promise<SyncOutcome> {
+async function syncWithLock(
+  remote: LockSpyRemote,
+  r: Replica,
+  reasons?: Array<{ logicalKey: string; reason: string }>,
+): Promise<SyncOutcome> {
   const before = remote.lockWrites;
-  const result = await sync(r);
+  const result = await sync(r, reasons);
   assert.equal(remote.lockWrites, before + 1, "락을 1번 잡는다");
   return result;
 }
@@ -339,11 +343,9 @@ describe("syncAtomic 조기 종료 — 할 일이 있으면 전체 흐름", () =
 
   test("reasons 를 받으면 변경이 없어도 거부 결과를 돌려준다", async () => {
     const { remote, b } = await settledPair();
-    const before = remote.lockWrites;
 
-    const result = await sync(b, [{ logicalKey: FILE_KEY, reason: "why" }]);
+    const result = await syncWithLock(remote, b, [{ logicalKey: FILE_KEY, reason: "why" }]);
 
-    assert.equal(remote.lockWrites, before + 1);
     assert.deepEqual(
       result.push.reasons?.rejected.map((r) => [r.logicalKey, r.code]),
       [[FILE_KEY, "not-pushed"]],
